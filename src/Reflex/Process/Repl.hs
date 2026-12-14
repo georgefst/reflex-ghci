@@ -337,7 +337,7 @@ testRepl = runHeadlessApp $ do
     r4 <- assertStdoutEq "Simple command (2+2)" (Map.lookup 12 o) "4"
     r5 <- assertStdoutEq "Simple command (3+4)" (Map.lookup 13 o) "7"
     r6 <- assertStderr "Exception" (Map.lookup 14 o) (C8.isInfixOf "*** Exception" . unLines)
-    r7 <- assertStdoutEq "Reload (:r)" (Map.lookup 15 o) "Ok, no modules loaded."
+    r7 <- assertStdoutEq "Reload (:r)" (Map.lookup 15 o) "Ok, no modules to be reloaded."
     r8 <- assertStdoutEq "Quit (:q)" (Map.lookup 16 o) "Leaving GHCi."
     pure $ and [r1, r2, r3, r4, r5, r6, r7, r8]
   performEvent $ ffor passed $ \case

@@ -25,7 +25,7 @@ import qualified Reflex.Process.Repl as Repl
 
 -- | The main reflex-ghci widget
 run :: String -> Maybe String -> IO ()
-run cmd expr = mainWidget $ initManager_ $ do
+run cmd expr = mainWidget def $ initManager_ $ do
   tabNavigation
   exit' <- keyCombo (V.KChar 'c', [V.MCtrl])
   exit <- keyCombo (V.KChar 'x', [V.MCtrl])
