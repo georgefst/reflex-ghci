@@ -171,10 +171,28 @@ repl
   -- ^ Command to run to enter repl
   -> Event t [Command]
   -- ^ Commands to send to the repl
+  -> (Int -> ByteString)
+  -- ^ Given a command's index, a repl statement to submit immediately after
+  -- that command which prints the exact same text to /both/ stdout and stderr,
+  -- satisfying the @isPrompt@ test below.
+  --
+  -- A marker has to be an ordinary evaluated statement rather than GHCi's own
+  -- prompt, for two independent reasons:
+  --
+  --   * @:set prompt-function@ is rejected outright under
+  --     @-fexternal-interpreter@ ("this operation requires
+  --     -fno-external-interpreter"), and GHCi turns that on unconditionally
+  --     when cross-compiling -- as it does for wasm32-wasi.
+  --
+  --   * @:set prompt@ would survive that, but GHCi writes no prompt at all when
+  --     its stdin is not a terminal, which is exactly how it is driven here.
+  --     What made @prompt-function@ work was never the prompt but its /side
+  --     effect/: it wrote to stderr as it was evaluated. A statement keeps that
+  --     property and drops the rest.
   -> (Int -> ByteString -> Bool)
   -- ^ Test for determining whether a line is the prompt we're waiting or
   -> m (Repl t)
-repl runRepl cmds isPrompt = do
+repl runRepl cmds mkMarker isPrompt = do
   let ix0 = 1
   n <- liftIO $ newIORef ix0
   newIxedInput <- performEvent $ ffor cmds $ \inputs -> do
@@ -183,7 +201,7 @@ repl runRepl cmds isPrompt = do
       pure $ (new_n, input')
   ixedInput <- foldDyn Map.union Map.empty newIxedInput
   proc <- createProcess runRepl $ ProcessConfig
-    { _processConfig_stdin = fmapMaybe sendCommands cmds
+    { _processConfig_stdin = fmapMaybe (sendIndexedCommands mkMarker) newIxedInput
     , _processConfig_signal = never
     }
   pb <- getPostBuild
@@ -294,6 +312,15 @@ sendCommands cmds = case cmds of
   [] -> Nothing
   xs -> Just $ SendPipe_Message (C8.intercalate "\n" (unCommand <$> xs) <> "\n")
 
+-- | Like 'sendCommands', but interleaves each command with a companion
+-- statement (built from that command's assigned index by the given
+-- function) that marks the end of its output. See 'repl'.
+sendIndexedCommands :: (Int -> ByteString) -> Map Int Command -> Maybe (SendPipe ByteString)
+sendIndexedCommands mkMarker m
+  | Map.null m = Nothing
+  | otherwise = Just $ SendPipe_Message $
+      C8.concat [ unCommand c <> "\n" <> mkMarker ix <> "\n" | (ix, c) <- Map.toAscList m ]
+
 -- * Misc
 
 fst3 :: (a, b, c) -> a
@@ -315,7 +342,8 @@ testRepl = runHeadlessApp $ do
   testCommands <- mkTestCommands
   let cmds = mergeWith (\a b -> a <> b)
         [ command (C8.intercalate "\n"
-            [ ":set prompt-function \\_ x -> let s = \"\\n\" <> show x <> \"" <> promptPostfix <> "\\n\" in System.IO.hPutStr System.IO.stderr s >> pure s"
+            [ ":set prompt \"\""
+            , ":set prompt-cont \"\""
             , ":set -fno-break-on-exception"
             , ":set -fno-break-on-error"
             , ":set -v1"
@@ -326,19 +354,19 @@ testRepl = runHeadlessApp $ do
             ]) <$ pb
         , testCommands
         ]
-  rec (Repl _ finished _ exit) <- repl (P.shell "ghci") cmds $ \cur line -> (C8.pack (show cur) <> promptPostfix) == line
+  rec (Repl _ finished _ exit) <- repl (P.shell "ghci") cmds mkMarker $ \cur line -> (C8.pack (show cur) <> promptPostfix) == line
   output <- foldDyn Map.union Map.empty finished
   passed <- performEvent $ ffor (tagPromptlyDyn output exit) $ \o -> do
     liftIO $ print o
     liftIO $ putStrLn "testRepl:"
-    r1 <- assertStdoutEq "Simple command (1+1)" (Map.lookup 9 o) "2"
-    r2 <- assertStdoutEq "IO action (putStrLn)" (Map.lookup 10 o) "hello"
-    r3 <- assertStderr "Not in scope error" (Map.lookup 11 o) (C8.isInfixOf "Variable not in scope: oops" . unLines)
-    r4 <- assertStdoutEq "Simple command (2+2)" (Map.lookup 12 o) "4"
-    r5 <- assertStdoutEq "Simple command (3+4)" (Map.lookup 13 o) "7"
-    r6 <- assertStderr "Exception" (Map.lookup 14 o) (C8.isInfixOf "*** Exception" . unLines)
-    r7 <- assertStdoutEq "Reload (:r)" (Map.lookup 15 o) "Ok, no modules to be reloaded."
-    r8 <- assertStdoutEq "Quit (:q)" (Map.lookup 16 o) "Leaving GHCi."
+    r1 <- assertStdoutEq "Simple command (1+1)" (Map.lookup 10 o) "2"
+    r2 <- assertStdoutEq "IO action (putStrLn)" (Map.lookup 11 o) "hello"
+    r3 <- assertStderr "Not in scope error" (Map.lookup 12 o) (C8.isInfixOf "Variable not in scope: oops" . unLines)
+    r4 <- assertStdoutEq "Simple command (2+2)" (Map.lookup 13 o) "4"
+    r5 <- assertStdoutEq "Simple command (3+4)" (Map.lookup 14 o) "7"
+    r6 <- assertStderr "Exception" (Map.lookup 15 o) (C8.isInfixOf "*** Exception" . unLines)
+    r7 <- assertStdoutEq "Reload (:r)" (Map.lookup 16 o) "Ok, no modules to be reloaded."
+    r8 <- assertStdoutEq "Quit (:q)" (Map.lookup 17 o) "Leaving GHCi."
     pure $ and [r1, r2, r3, r4, r5, r6, r7, r8]
   performEvent $ ffor passed $ \case
     False -> error "Test failed"
@@ -346,6 +374,10 @@ testRepl = runHeadlessApp $ do
   where
     promptPostfix :: ByteString
     promptPostfix = "_reflex_ghci_prompt>"
+    mkMarker ix =
+      let marker = "\\n" <> C8.pack (show (ix + 1)) <> promptPostfix <> "\\n"
+          out h = "System.IO.hPutStr System.IO." <> h <> " \"" <> marker <> "\" >> System.IO.hFlush System.IO." <> h
+      in out "stderr" <> " >> " <> out "stdout"
 
 -- | Constructs some testing commands that are fed in on a timer
 mkTestCommands :: (PerformEvent t m, PostBuild t m, TriggerEvent t m, MonadIO (Performable m)) => m (Event t [Command])

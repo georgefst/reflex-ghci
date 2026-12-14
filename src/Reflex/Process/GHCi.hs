@@ -57,7 +57,7 @@ ghci runGhci expr reload shutdown = do
   _ <- liftIO $ Signals.installHandler Signals.sigINT (Signals.Catch (return ())) Nothing
   pb <- getPostBuild
   rec
-    r@(Repl proc _finished started exit) <- repl runGhci inputs isPrompt
+    r@(Repl proc _finished started exit) <- repl runGhci inputs mkMarker isPrompt
     let inputs = mergeWith (<>)
           [ commands setupCommands <$ pb
           , command ":r" <$ interrupted
@@ -90,8 +90,19 @@ ghci runGhci expr reload shutdown = do
     promptPostfix :: ByteString
     promptPostfix = "_reflex_ghci_prompt>"
     isPrompt cur line = (C8.pack (show cur) <> promptPostfix) == line
+    -- Prints the same marker line on both stdout and stderr as an ordinary
+    -- interactively-evaluated statement, rather than via GHCi's
+    -- @:set prompt-function@ (see 'repl' for why). Submitted right after
+    -- command @ix@, it must be labelled @ix+1@: 'accumHandle' closes out
+    -- command @ix@'s output upon seeing the marker for @ix+1@, mirroring how
+    -- GHCi's own prompt always names the /next/ line about to be read.
+    mkMarker ix =
+      let marker = "\\n" <> C8.pack (show (ix + 1)) <> promptPostfix <> "\\n"
+          out h = "System.IO.hPutStr System.IO." <> h <> " \"" <> marker <> "\" >> System.IO.hFlush System.IO." <> h
+      in out "stderr" <> " >> " <> out "stdout"
     setupCommands =
-      [ ":set prompt-function \\_ x -> let s = \"\\n\" <> show x <> \"" <> promptPostfix <> "\\n\" in System.IO.hPutStr System.IO.stderr s >> pure s"
+      [ ":set prompt \"\""
+      , ":set prompt-cont \"\""
       , ":set -fno-break-on-exception"
       , ":set -fno-break-on-error"
       , ":set -v1"

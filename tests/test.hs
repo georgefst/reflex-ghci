@@ -46,12 +46,12 @@ main = do
       performEvent_ $ ffor (tagPromptlyDyn results (_repl_exited r)) $ \o -> do
         liftIO $ print o
         liftIO $ putStrLn "Simple tests with no reloading or interrupts:"
-        r1 <- assertStdoutEq "Load and run package (exe-pkg/Main.hs:main)" (Map.lookup 10 o) "Hello, Haskell!"
-        r2 <- assertStderr "Fail to load package (lib-pkg-err)" (Map.lookup 11 o) (C8.isInfixOf "Multiple declarations" . unLines)
-        r3 <- assertStdout "Load package (lib-pkg)" (Map.lookup 12 o) (C8.isInfixOf "Ok, four modules loaded" . unLines)
-        r4 <- assertCmd "Exception (lib-pkg/src/MyLib.hs:err)" (Map.lookup 14 o) hasErrors
-        r5 <- assertCmd "Variable not in scope (lib-pkg/src/MyLib.hs:notFound)" (Map.lookup 15 o) hasErrors
-        r6 <- assertStdoutEq "Expression completed (lib-pkg/src/MyLib.hs:done)" (Map.lookup 16 o) "done"
+        r1 <- assertStdoutEq "Load and run package (exe-pkg/Main.hs:main)" (Map.lookup 11 o) "Hello, Haskell!"
+        r2 <- assertStderr "Fail to load package (lib-pkg-err)" (Map.lookup 12 o) (C8.isInfixOf "Multiple declarations" . unLines)
+        r3 <- assertStdout "Load package (lib-pkg)" (Map.lookup 13 o) (C8.isInfixOf "Ok, four modules loaded" . unLines)
+        r4 <- assertCmd "Exception (lib-pkg/src/MyLib.hs:err)" (Map.lookup 15 o) hasErrors
+        r5 <- assertCmd "Variable not in scope (lib-pkg/src/MyLib.hs:notFound)" (Map.lookup 16 o) hasErrors
+        r6 <- assertStdoutEq "Expression completed (lib-pkg/src/MyLib.hs:done)" (Map.lookup 17 o) "done"
         when (not . and $ [r1, r2, r3, r4, r5, r6]) $ error "Tests failed"
     pure $ () <$ _repl_exited r
   testRepl
@@ -77,6 +77,6 @@ watchAndReloadTest = withSystemTempDirectory "reflex-ghci-test" $ \p -> do
     output <- foldDyn Map.union Map.empty $ _repl_finished g
 
     performEvent $ ffor (tagPromptlyDyn output (_repl_exited g)) $ \o -> do
-      r1 <- assertCmd "Failed to load file" (Map.lookup 8 o) hasErrors
-      r2 <- assertCmd "Changed file detected and loaded" (Map.lookup 9 o) (not . hasErrors)
+      r1 <- assertCmd "Failed to load file" (Map.lookup 9 o) hasErrors
+      r2 <- assertCmd "Changed file detected and loaded" (Map.lookup 10 o) (not . hasErrors)
       when (not . and $ [r1, r2]) $ error "Test failed"
