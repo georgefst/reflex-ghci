@@ -12,6 +12,7 @@
 module Reflex.Process.GHCi
   ( ghci
   , ghciWatch
+  , ghciWatchIgnoring
   , module X
   , hasErrors
   ) where
@@ -141,7 +142,26 @@ ghciWatch
   -> Event t ()
   -> Event t ()
   -> m (Repl t)
-ghciWatch p mexpr reload shutdown = do
+ghciWatch = ghciWatchIgnoring (const $ const False)
+
+ghciWatchIgnoring
+  :: ( TriggerEvent t m
+     , PerformEvent t m
+     , MonadIO (Performable m)
+     , PostBuild t m
+     , MonadIO m
+     , MonadFix m
+     , MonadHold t m
+     , Adjustable t m
+     , NotReady t m
+     )
+  => (FilePath -> FilePath -> Bool)
+  -> P.CreateProcess
+  -> Maybe Command
+  -> Event t ()
+  -> Event t ()
+  -> m (Repl t)
+ghciWatchIgnoring ignore p mexpr reload shutdown = do
   -- Get the current directory so we can observe changes in it
   dir <- liftIO getCurrentDirectory
 
@@ -163,6 +183,7 @@ ghciWatch p mexpr reload shutdown = do
         }
   fsEvents <- watchDirectoryTree fsConfig (dir <$ pb) $ \e ->
     takeExtension (FS.eventPath e) `elem` [".hs", ".lhs"]
+      && not (ignore dir (FS.eventPath e))
 
   -- Events are batched because otherwise we'd get several updates corresponding to one
   -- user-level change. For example, saving a file in vim results in an event claiming
