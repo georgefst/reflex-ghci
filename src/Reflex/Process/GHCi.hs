@@ -20,6 +20,7 @@ module Reflex.Process.GHCi
   , Activity(..)
   , Progress(..)
   , LoadResult(..)
+  , Evaluated(..)
   , Diagnostics
   , isLoadCommand
     -- * Re-exports
@@ -85,7 +86,7 @@ data GHCi t = GHCi
   -- ^ Fires when loads finish: the initial one, and each reload. Several can
   -- finish at once, should their output arrive together, hence a list, oldest
   -- first.
-  , _ghci_evaluated :: Event t (NonEmpty Command)
+  , _ghci_evaluated :: Event t (NonEmpty Evaluated)
   -- ^ Fires when other commands finish, oldest first, as for '_ghci_loaded'.
   -- Whether one threw an exception isn't reported: GHCi only says so in text
   -- meant for people, which a program could imitate by printing the same
@@ -97,6 +98,19 @@ data GHCi t = GHCi
   -- frame as they're given. Those 'ghci' sends itself, such as for reloads,
   -- aren't included.
   }
+
+-- | A command other than a load, once it's finished.
+data Evaluated = Evaluated
+  { _evaluated_index :: !Int
+  -- ^ See 'Repl'.
+  , _evaluated_command :: !Command
+  , _evaluated_diagnostics :: ![Diagnostic]
+  -- ^ Those it reported, such as errors in the expression itself, by file,
+  -- then in the order reported. Those not about a file on disk (see 'isSourceFile') also
+  -- go into '_ghci_diagnostics' until the next command, but there, there's no
+  -- telling which command they came from.
+  }
+  deriving (Eq, Show)
 
 -- | What GHCi is doing.
 data Activity
@@ -282,7 +296,7 @@ data In
 
 data Out
   = Out_Loaded LoadResult
-  | Out_Evaluated Command
+  | Out_Evaluated Evaluated
 
 data State = State
   { _state_pending :: !(Map Int Pending)
@@ -323,7 +337,7 @@ step cs i s = case i of
          , os <> [outcome ix p]
          )
     outcome ix p = case Map.lookup ix cs of
-      Just c | not (isLoadCommand c) -> Out_Evaluated c
+      Just c | not (isLoadCommand c) -> Out_Evaluated . Evaluated ix c $ foldMap reverse (_pending_diagnostics p)
       _ -> Out_Loaded $ fromMaybe
         (if any (any isError) (_pending_diagnostics p) then LoadResult_Failed else LoadResult_Ok)
         (_pending_result p)
@@ -357,9 +371,8 @@ commitDiagnostics :: Maybe Command -> Pending -> Diagnostics -> Diagnostics
 commitDiagnostics c p old = Map.union (reverse <$> _pending_diagnostics p) $
   if replacesModules
     then Map.empty
-    else Map.filterWithKey (\f _ -> onDisk f && not (Set.member f $ _pending_compiled p)) old
+    else Map.filterWithKey (\f _ -> isSourceFile f && not (Set.member f $ _pending_compiled p)) old
   where
-    onDisk f = not (null f) && not ("<" `List.isPrefixOf` f)
     replacesModules = case C8.words . displayCommand <$> c of
       Just (w : _) -> w `elem` [":l", ":load"]
       _ -> False

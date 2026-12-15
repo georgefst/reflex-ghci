@@ -14,6 +14,8 @@
 * Support reflex-vty 1.3.
 * *Breaking change*: `ghciWatch` and `ghciWatchIgnoring` take an `Event` of other commands to send, such as expressions typed in by a user. `_ghci_sent` reports the indices they got.
 * `_repl_sent` fires in the same frame as the commands are given, numbered in the order given, so that a caller can tell which index each got. `GHCi`'s new `_ghci_sent` does so for the commands given to `ghci` (or the other commands given to `ghciWatch`).
+* *Breaking change*: `_ghci_evaluated` reports an `Evaluated`: each command's index, and the diagnostics it reported, so that errors in an expression can be told apart from those of other commands.
+* `isSourceFile`: whether a diagnostic's file is on disk, rather than, say, an expression at the prompt.
 
 ## 0.2.0.1
 

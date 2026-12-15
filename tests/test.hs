@@ -43,7 +43,7 @@ batchTest = do
     sent <- foldDyn (flip Map.union) Map.empty $ _ghci_sent g
     performEvent $ ffor (tag ((,) <$> current evaluated <*> current sent) (_repl_exited $ _ghci_repl g)) $ \(es, s) -> liftIO $
       and <$> sequence
-        [ check "Every evaluation reported" (map displayCommand es) ["1", "2", "3"]
+        [ check "Every evaluation reported" (map (displayCommand . _evaluated_command) es) ["1", "2", "3"]
         , check "Indices of the commands given together" (displayCommand <$> s) (Map.fromList $ zip [1 ..] ["1", "2", "3", ":q"])
         ]
 
@@ -109,8 +109,11 @@ ghciTest = do
       and <$> sequence
         [ check "Load and run (exe-pkg/Main.hs:main)" (out 2) ["Hello, Haskell!"]
         , check "Loads: startup, exe-pkg, lib-pkg-err, lib-pkg" ls [LoadResult_Ok, LoadResult_Ok, LoadResult_Failed, LoadResult_Ok]
-        , check "Evaluations" (map displayCommand es) ["main", "import MyLib", "err", "notFound", "done", "putStr \"a\\n\\n\"", "putStr \"b\""]
+        , check "Evaluations" (map (displayCommand . _evaluated_command) es) ["main", "import MyLib", "err", "notFound", "done", "putStr \"a\\n\\n\"", "putStr \"b\""]
+        , check "Evaluations' indices" (map _evaluated_index es) [2, 5, 6, 7, 8, 9, 10]
         , check "Indices of the commands given" s script
+        , check "Evaluation's own error (notFound)" (map (any (T.isInfixOf "Variable not in scope: notFound") . _diagnostic_message) . concatMap _evaluated_diagnostics $ filter ((== 7) . _evaluated_index) es) [True]
+        , check "No error of its own (done)" (concatMap _evaluated_diagnostics $ filter ((== 8) . _evaluated_index) es) []
         , check "Failed load reports a structured error" (any (T.isInfixOf "Multiple declarations") $ concatMap _diagnostic_message $ errorsAt 3) True
         , check "Successful load clears it" (errorsAt 4) []
         , check "Load summary (lib-pkg)" (any ("Ok, four modules loaded" `C8.isInfixOf`) (out 4)) True

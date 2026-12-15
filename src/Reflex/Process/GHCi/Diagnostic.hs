@@ -16,6 +16,7 @@ module Reflex.Process.GHCi.Diagnostic
   , Position(..)
   , parseDiagnostic
   , diagnosticFile
+  , isSourceFile
   , isError
   , errorCodeUrl
   ) where
@@ -101,6 +102,11 @@ instance FromJSON Position where
 -- some have no location at all, for which this gives the empty string.
 diagnosticFile :: Diagnostic -> FilePath
 diagnosticFile = maybe "" _span_file . _diagnostic_span
+
+-- | Whether a 'diagnosticFile' is a file on disk, rather than, say, an
+-- expression typed at the prompt.
+isSourceFile :: FilePath -> Bool
+isSourceFile f = not (null f) && take 1 f /= "<"
 
 isError :: Diagnostic -> Bool
 isError = (== Severity_Error) . _diagnostic_severity
