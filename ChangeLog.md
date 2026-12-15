@@ -1,5 +1,18 @@
 # Revision history for reflex-ghci
 
+## Unreleased
+
+* *Breaking change*: `Repl` reports output as it arrives rather than accumulating it. `_repl_output` gives each complete line, tagged with the index of the command that produced it; `_repl_finished` gives the indices of commands whose output is complete; `_repl_sent` and `_repl_running` track commands. Index 0 is startup. `Cmd`, `Lines` and the `Accum` machinery are gone, along with the test helpers `Repl` used to export.
+* *Breaking change*: `ghci`, `ghciWatch` and `ghciWatchIgnoring` return a `GHCi`, which interprets the session: its `Activity` (including compilation progress), `LoadResult`s, finished evaluations, and the diagnostics that currently apply, by file. Loads and evaluations that finish together are reported together, as a `NonEmpty`. `hasErrors` is gone, and with it the detection of exceptions by matching GHCi's `*** Exception:` text.
+* Diagnostics come from GHC's `-fdiagnostics-as-json` (GHC 9.10 and later), parsed by the new `Reflex.Process.GHCi.Diagnostic`.
+* Requires GHC 9.10 or later.
+* Reload requests during a load are deferred until it finishes, rather than queued or interrupting it.
+* *Breaking change*: the expression `ghciWatch` evaluates after each successful load is a `Behavior`, sampled at that load.
+* GHCi runs in a process group of its own, so that interrupting it before a reload can't reach the caller. `ghci` no longer installs a process-wide `SIGINT` handler to protect the caller, nor resets it to the default when GHCi exits, which discarded any handler the caller had installed in the meantime.
+* *Breaking change*: `ghci`, `ghciWatch` and `ghciWatchIgnoring` take a `ProcessGroups`, from the new `withProcessGroups`, which kills every session's process group however the program ends, and turns SIGHUP and SIGTERM into an exception in the calling thread so that it gets the chance. GHCi being in a group of its own, it no longer gets the terminal's SIGHUP, so would otherwise outlive a program that ends while it's evaluating something.
+* Shutting down interrupts an expression being evaluated before sending `:q`, rather than leaving `:q` unread until GHCi is killed.
+* Support reflex-vty 1.3.
+
 ## 0.2.0.1
 
 * Support reflex-vty 0.5

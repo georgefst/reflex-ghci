@@ -4,125 +4,390 @@
 -}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE LambdaCase #-}
-{-# LANGUAGE MultiWayIf #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecursiveDo #-}
 {-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE StandaloneDeriving #-}
 module Reflex.Process.GHCi
-  ( ghci
+  ( -- * Running GHCi
+    GHCi(..)
+  , ghci
   , ghciWatch
   , ghciWatchIgnoring
+    -- * Cleaning up
+  , ProcessGroups
+  , withProcessGroups
+    -- * Session state
+  , Activity(..)
+  , Progress(..)
+  , LoadResult(..)
+  , Diagnostics
+  , isLoadCommand
+    -- * Re-exports
   , module X
-  , hasErrors
   ) where
 
 import Reflex
 import Reflex.FSNotify (watchDirectoryTree)
 import Reflex.Process (Process(..))
 
-import Control.Monad
+import Control.Concurrent (myThreadId, throwTo)
+import Control.Exception (IOException, finally, handle)
 import Control.Monad.Fix (MonadFix)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as C8
+import Data.Foldable (for_, toList, traverse_)
+import Data.IORef
+import qualified Data.List as List
+import Data.List.NonEmpty (NonEmpty, nonEmpty)
+import qualified Data.List.NonEmpty as NE
+import Data.Map (Map)
 import qualified Data.Map as Map
+import Data.Maybe (fromMaybe)
+import Data.Set (Set)
+import qualified Data.Set as Set
+import Data.Text (Text)
+import Data.Text.Encoding (decodeUtf8With)
+import Data.Text.Encoding.Error (lenientDecode)
 import System.Directory (getCurrentDirectory)
+import System.Exit (ExitCode(..))
 import qualified System.FSNotify as FS
 import System.FilePath.Posix (takeExtension)
 import qualified System.Info as Sys
 import qualified System.Posix.Signals as Signals
 import qualified System.Process as P
-import qualified Text.Regex.TDFA as Regex ((=~))
 
+import Reflex.Process.GHCi.Diagnostic as X
 import Reflex.Process.Repl as X
 
--- | Runs a GHCi process and reloads it whenever the provided event fires
+-- | A running GHCi session.
+data GHCi t = GHCi
+  { _ghci_repl :: Repl t
+  -- ^ The underlying repl, for its raw output and so on.
+  , _ghci_activity :: Dynamic t Activity
+  , _ghci_diagnostics :: Dynamic t Diagnostics
+  -- ^ The diagnostics that currently apply, by file (see 'diagnosticFile').
+  --
+  -- GHCi only reports a module's diagnostics when it compiles it, so a reload
+  -- that leaves a module alone also leaves its warnings out. These are
+  -- therefore kept per file, and a file's are only replaced once it's
+  -- compiled again. Those not about a file on disk, such as errors in an
+  -- expression typed at the prompt, last until the next command.
+  --
+  -- Requires @-fdiagnostics-as-json@ (GHC 9.10 or later), which 'ghci' sets
+  -- once GHCi is up. Pass it on GHCi's command line as well to cover the
+  -- initial load: otherwise that load's diagnostics are plain text, and only
+  -- its errors are reported here, when the setup's own reload retries the
+  -- modules that failed.
+  , _ghci_loaded :: Event t (NonEmpty LoadResult)
+  -- ^ Fires when loads finish: the initial one, and each reload. Several can
+  -- finish at once, should their output arrive together, hence a list, oldest
+  -- first.
+  , _ghci_evaluated :: Event t (NonEmpty Command)
+  -- ^ Fires when other commands finish, oldest first, as for '_ghci_loaded'.
+  -- Whether one threw an exception isn't reported: GHCi only says so in text
+  -- meant for people, which a program could imitate by printing the same
+  -- thing. That would need GHCi to report exceptions in a structured form, as
+  -- @-fdiagnostics-as-json@ does for compile-time diagnostics.
+  }
+
+-- | What GHCi is doing.
+data Activity
+  = Activity_Loading !(Maybe Progress)
+  -- ^ Starting up, or (re)loading modules.
+  | Activity_Evaluating !Command
+  -- ^ Running a command other than a load: typically evaluating an expression.
+  | Activity_Idle
+  -- ^ Waiting for a command.
+  | Activity_Exited !ExitCode
+  deriving (Eq, Show)
+
+-- | The module being compiled, from GHC's @[n of m] Compiling M@.
+data Progress = Progress
+  { _progress_index :: !Int
+  , _progress_total :: !Int
+  , _progress_module :: !Text
+  }
+  deriving (Eq, Ord, Show)
+
+data LoadResult = LoadResult_Ok | LoadResult_Failed
+  deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
+type Diagnostics = Map FilePath [Diagnostic]
+
+-- | Whether a command (re)loads modules, as opposed to evaluating something.
+isLoadCommand :: Command -> Bool
+isLoadCommand c = case C8.words (displayCommand c) of
+  w : _ -> w `elem` [":r", ":reload", ":l", ":load", ":add"]
+  [] -> False
+
+-- | Runs a GHCi process, in a process group of its own, so that interrupting
+-- it affects nothing else, and so that everything it starts can be killed
+-- together once the program is done (see 'withProcessGroups').
+--
+-- Reloads are requested rather than sent: one requested while an expression
+-- is being evaluated interrupts it first, and one requested during a load
+-- waits for it to finish (any number of requests coalesce into one reload).
+-- Likewise, shutting down interrupts an expression being evaluated, so that it
+-- can clean up before GHCi quits, rather than leaving @:q@ unread behind it.
 ghci
-  :: ( Adjustable t m
-     , MonadFix m
+  :: forall t m.
+     ( MonadFix m
      , MonadHold t m
      , MonadIO (Performable m)
      , MonadIO m
-     , NotReady t m
      , PerformEvent t m
      , PostBuild t m
      , TriggerEvent t m
      )
-  => P.CreateProcess -- ^ How to run GHCi
+  => ProcessGroups -- ^ Where to record GHCi's process group
+  -> P.CreateProcess -- ^ How to run GHCi
   -> Event t [Command] -- ^ Send an expression to evaluate
   -> Event t () -- ^ Reload
   -> Event t () -- ^ Shutdown
-  -> m (Repl t)
-ghci runGhci expr reload shutdown = do
-  _ <- liftIO $ Signals.installHandler Signals.sigINT (Signals.Catch (return ())) Nothing
-  pb <- getPostBuild
+  -> m (GHCi t)
+ghci groups runGhci expr reload shutdown = do
   rec
-    r@(Repl proc _finished started exit) <- repl runGhci inputs mkMarker isPrompt
+    r <- repl runGhci { P.create_group = True } setup inputs mkMarker isMarker
+    -- Its process group's ID is its process ID
+    liftIO $ traverse_ (register groups) =<< P.getPid (_process_handle $ _repl_process r)
+    g <- session r
     let inputs = mergeWith (<>)
-          [ commands setupCommands <$ pb
-          , command ":r" <$ interrupted
-          , command ":r" <$ reload'
-          , command ":q" <$ shutdown
+          [ command ":r" <$ reloadNow
+          , command ":q" <$ quitNow
           , expr
           ]
-    let interruptible = ffor started $ \case
-          (_, Nothing) -> False
-          _ -> True
+        activity = current $ _ghci_activity g
     -- Don't allow reloads too close together. Sometimes a single change that
     -- results in a reload might actually cause multiple reload events (e.g.,
     -- an editor writing a file by deleting and writing it, resulting in two
     -- filesystem events)
     reloadThrottled <- throttle 0.1 reload
-    let reload' = gate (not <$> current interruptible) reloadThrottled
-    interrupted <- performEvent $ ffor (gate (current interruptible) reloadThrottled) $ \_ -> do
-      liftIO $ P.interruptProcessGroupOf $ _process_handle proc
+    let interrupt = performEvent . fmap (\_ -> liftIO $ P.interruptProcessGroupOf $ _process_handle $ _repl_process r)
+          . gate (isEvaluating <$> activity)
+    interrupted <- interrupt reloadThrottled
+    interruptedToQuit <- interrupt shutdown
+    let quitNow = leftmost [interruptedToQuit, gate (not . isEvaluating <$> activity) shutdown]
+    reloadDeferred <- holdDyn False $ leftmost
+      [ False <$ _ghci_loaded g
+      , True <$ gate (isLoading <$> activity) reloadThrottled
+      ]
+    let reloadNow = leftmost
+          [ interrupted
+          , () <$ gate (current reloadDeferred) (_ghci_loaded g)
+          , gate ((== Activity_Idle) <$> activity) reloadThrottled
+          ]
     -- If we can't shut down cleanly within 2 seconds, kill it
     forceShutdown <- delay 2 shutdown
     performEvent_ $ ffor forceShutdown $ \_ -> liftIO $ do
-      let h = _process_handle proc
+      let h = _process_handle $ _repl_process r
       P.interruptProcessGroupOf h
       P.terminateProcess h
-    -- Reinstall the default signal handler after the repl process exits
-    performEvent_ $ ffor exit $ \_ -> liftIO $
-      void $ Signals.installHandler Signals.sigINT Signals.Default Nothing
-  pure r
+  pure g
   where
-    promptPostfix :: ByteString
-    promptPostfix = "_reflex_ghci_prompt>"
-    isPrompt cur line = (C8.pack (show cur) <> promptPostfix) == line
+    isEvaluating = \case
+      Activity_Evaluating _ -> True
+      _ -> False
+    isLoading = \case
+      Activity_Loading _ -> True
+      _ -> False
+    markerSuffix :: ByteString
+    markerSuffix = "_reflex_ghci_prompt>"
+    isMarker n l = (C8.pack (show n) <> markerSuffix) == l
     -- Prints the same marker line on both stdout and stderr as an ordinary
     -- interactively-evaluated statement, rather than via GHCi's
-    -- @:set prompt-function@ (see 'repl' for why). Submitted right after
-    -- command @ix@, it must be labelled @ix+1@: 'accumHandle' closes out
-    -- command @ix@'s output upon seeing the marker for @ix+1@, mirroring how
-    -- GHCi's own prompt always names the /next/ line about to be read.
-    mkMarker ix =
-      let marker = "\\n" <> C8.pack (show (ix + 1)) <> promptPostfix <> "\\n"
+    -- @:set prompt-function@ (see 'repl' for why).
+    mkMarker n =
+      let marker = "\\n" <> C8.pack (show n) <> markerSuffix <> "\\n"
           out h = "System.IO.hPutStr System.IO." <> h <> " \"" <> marker <> "\" >> System.IO.hFlush System.IO." <> h
       in out "stderr" <> " >> " <> out "stdout"
-    setupCommands =
+    setup =
       [ ":set prompt \"\""
       , ":set prompt-cont \"\""
       , ":set -fno-break-on-exception"
       , ":set -fno-break-on-error"
       , ":set -v1"
       , ":set -fno-hide-source-paths"
-      , ":set -ferror-spans"
-      , ":set -fdiagnostics-color=never" -- TODO handle ansi escape codes in output
-      , ":r" -- This is here because we might hit errors at load time, before we've had a chance to set up the prompt. This will re-print those errors.
+      , ":set -fdiagnostics-as-json"
+      , ":set -fdiagnostics-color=never"
+      -- Load-time errors may have come before any of the above took effect.
+      -- Reloading retries the modules that failed, which reports them again.
+      , ":r"
       ]
 
--- | Detect errors reported in stdout or stderr
-hasErrors :: Cmd -> Bool
-hasErrors (Cmd _ o e) =
-  let errs l =
-        l Regex.=~ exceptionMessage ||
-        l Regex.=~ interactiveErrorMessage ||
-        l Regex.=~ moduleLoadError
-      errOnStderr = any errs $ _lines_terminated e
-      errOnStdout = any (Regex.=~ failedModulesLoaded) $ _lines_terminated o
-  in errOnStderr || errOnStdout
+-- | Interpret a GHCi repl's output.
+session
+  :: forall t m. (Reflex t, MonadFix m, MonadHold t m)
+  => Repl t
+  -> m (GHCi t)
+session r = do
+  let inputs :: Event t [In]
+      inputs = mergeWith (<>)
+        [ pure . In_Sent <$> _repl_sent r
+        , pure . In_Output <$> _repl_output r
+        , pure . In_Finished <$> _repl_finished r
+        ]
+  (st, outs) <- mapAccum (\s ins -> List.foldl' (\(s', os) i -> (os <>) <$> step i s') (s, []) ins) state0 inputs
+  exited <- holdDyn Nothing $ Just <$> _repl_exited r
+  let activity = ffor3 exited (_repl_running r) st $ \ex running s -> case (ex, running) of
+        (Just c, _) -> Activity_Exited c
+        (Nothing, Nothing) -> Activity_Idle
+        (Nothing, Just ix) -> case Map.lookup ix (_state_pending s) of
+          Nothing -> Activity_Idle
+          Just p
+            | pendingIsLoad p -> Activity_Loading $ _pending_progress p
+            | otherwise -> maybe Activity_Idle Activity_Evaluating $ _pending_command p
+  diagnostics <- holdUniqDyn $ ffor st $ \s ->
+    List.foldl' (flip commitDiagnostics) (_state_diagnostics s) (Map.elems $ _state_pending s)
+  pure $ GHCi
+    { _ghci_repl = r
+    , _ghci_activity = activity
+    , _ghci_diagnostics = diagnostics
+    , _ghci_loaded = fmapMaybe (\os -> nonEmpty [l | Out_Loaded l <- os]) outs
+    , _ghci_evaluated = fmapMaybe (\os -> nonEmpty [e | Out_Evaluated e <- os]) outs
+    }
+
+-- * Interpreting output
+
+data In
+  = In_Sent (Map Int Command)
+  | In_Output (NonEmpty Line)
+  | In_Finished (NonEmpty Int)
+
+data Out
+  = Out_Loaded LoadResult
+  | Out_Evaluated Command
+
+data State = State
+  { _state_pending :: !(Map Int Pending)
+  -- ^ Commands that haven't finished, by index.
+  , _state_diagnostics :: !Diagnostics
+  -- ^ As of the last command to finish.
+  }
+
+-- | What we've learnt so far from an unfinished command's output.
+data Pending = Pending
+  { _pending_command :: !(Maybe Command)
+  -- ^ 'Nothing' for startup.
+  , _pending_progress :: !(Maybe Progress)
+  , _pending_compiled :: !(Set FilePath)
+  , _pending_diagnostics :: !(Map FilePath [Diagnostic])
+  -- ^ Newest first.
+  , _pending_result :: !(Maybe LoadResult)
+  }
+
+state0 :: State
+state0 = State (Map.singleton 0 $ pending Nothing) Map.empty
+
+pending :: Maybe Command -> Pending
+pending c = Pending c Nothing Set.empty Map.empty Nothing
+
+pendingIsLoad :: Pending -> Bool
+pendingIsLoad = maybe True isLoadCommand . _pending_command
+
+step :: In -> State -> (State, [Out])
+step i s = case i of
+  -- Output can arrive before its command is sent, from something the previous command left running.
+  In_Sent m -> (s { _state_pending = Map.unionWith (\old new -> old { _pending_command = _pending_command new }) (_state_pending s) (pending . Just <$> m) }, [])
+  In_Output ls ->
+    ( s { _state_pending = List.foldl' (\ps l -> Map.alter (Just . line l . fromMaybe (pending Nothing)) (_line_command l) ps) (_state_pending s) (toList ls) }
+    , []
+    )
+  In_Finished ixs -> List.foldl' finish (s, []) ixs
+  where
+    finish (s', os) ix = case Map.updateLookupWithKey (\_ _ -> Nothing) ix (_state_pending s') of
+      (Nothing, _) -> (s', os)
+      (Just p, ps) ->
+        ( State ps (commitDiagnostics p (_state_diagnostics s'))
+        , os <> [outcome p]
+        )
+    outcome p = case _pending_command p of
+      Just c | not (isLoadCommand c) -> Out_Evaluated c
+      _ -> Out_Loaded $ fromMaybe
+        (if any (any isError) (_pending_diagnostics p) then LoadResult_Failed else LoadResult_Ok)
+        (_pending_result p)
+
+-- | Take account of a line of a command's output.
+line :: Line -> Pending -> Pending
+line (Line _ s l) p = case s of
+  Stream_Stdout
+    | Just (prog, file) <- compiling l -> p
+        { _pending_progress = Just prog
+        , _pending_compiled = Set.insert file $ _pending_compiled p
+        }
+    | "Ok," `C8.isPrefixOf` l -> p { _pending_result = Just LoadResult_Ok }
+    | "Failed," `C8.isPrefixOf` l -> p { _pending_result = Just LoadResult_Failed }
+    | otherwise -> p
+  Stream_Stderr
+    | Just d <- parseDiagnostic l -> p
+        { _pending_diagnostics = Map.insertWith (<>) (diagnosticFile d) [d] $ _pending_diagnostics p }
+    | otherwise -> p
+
+-- | Apply a command's diagnostics to those from before it: the files it
+-- compiled get its diagnostics in place of their old ones, and those not
+-- about a file on disk are replaced outright. A @:load@ replaces the set of
+-- modules altogether, and with it every old diagnostic.
+--
+-- This assumes that the path in GHC's @[n of m] Compiling@ line is spelt the
+-- same as the diagnostics' @span.file@: otherwise a file's old diagnostics
+-- would never be replaced. So far, they've matched whether absolute (as under
+-- @cabal repl@) or relative.
+commitDiagnostics :: Pending -> Diagnostics -> Diagnostics
+commitDiagnostics p old = Map.union (reverse <$> _pending_diagnostics p) $
+  if replacesModules
+    then Map.empty
+    else Map.filterWithKey (\f _ -> onDisk f && not (Set.member f $ _pending_compiled p)) old
+  where
+    onDisk f = not (null f) && not ("<" `List.isPrefixOf` f)
+    replacesModules = case C8.words . displayCommand <$> _pending_command p of
+      Just (w : _) -> w `elem` [":l", ":load"]
+      _ -> False
+
+-- | Parse GHC's progress output:
+--
+-- > [ 3 of 13] Compiling Common.Api       ( /path/to/Common/Api.hs, interpreted )[common-0.1.0.0-inplace]
+compiling :: ByteString -> Maybe (Progress, FilePath)
+compiling l = do
+  r0 <- C8.stripPrefix "[" l
+  (n, r1) <- C8.readInt $ C8.dropWhile (== ' ') r0
+  r2 <- C8.stripPrefix " of " r1
+  (total, r3) <- C8.readInt r2
+  r4 <- C8.stripPrefix "] Compiling " r3
+  let (modName, r5) = C8.break (== ' ') r4
+      file = C8.takeWhile (/= ',') $ C8.dropWhile (== ' ') $ C8.drop 1 $ C8.dropWhile (/= '(') r5
+  pure (Progress n total (decode modName), C8.unpack file)
+
+decode :: ByteString -> Text
+decode = decodeUtf8With lenientDecode
+
+-- * Cleaning up
+
+-- | Where GHCi sessions' process groups are recorded, so that they can be
+-- killed once the program is done with them: see 'withProcessGroups'.
+newtype ProcessGroups = ProcessGroups { register :: P.Pid -> IO () }
+
+-- | Run something that uses 'ghci', making sure that however it ends, no
+-- process a GHCi session started outlives it. Shutting a session down sends
+-- @:q@, and terminates GHCi should it not quit in time, but that can leave
+-- survivors: whatever an expression started, say. And a program that ends
+-- without shutting its sessions down leaves GHCi itself running, should it be
+-- busy evaluating an expression, rather than reading the input that has gone
+-- away. Usually the groups have already gone by the end, hence ignoring
+-- 'IOException', as there is then nothing to signal.
+--
+-- Closing the terminal (SIGHUP) or being asked to stop (SIGTERM) would
+-- otherwise end the program without any cleanup, so those become an exception
+-- in the calling thread, which should therefore be the main one. Something
+-- run within may replace these handlers with its own, as reflex-vty does, as
+-- long as it then returns normally.
+withProcessGroups :: (ProcessGroups -> IO a) -> IO a
+withProcessGroups act = do
+  groups <- newIORef []
+  caller <- myThreadId
+  for_ [Signals.sigHUP, Signals.sigTERM] $ \s ->
+    Signals.installHandler s (Signals.CatchOnce $ throwTo caller $ ExitFailure 1) Nothing
+  act (ProcessGroups $ \g -> atomicModifyIORef' groups $ \gs -> (g : gs, ()))
+    `finally` (traverse_ (handle (\(_ :: IOException) -> pure ()) . Signals.signalProcessGroup Signals.sigKILL) =<< readIORef groups)
 
 -- | Run a GHCi process that watches for changes to Haskell source files in the
 -- current directory and reloads if they are modified
@@ -134,14 +399,14 @@ ghciWatch
      , MonadIO m
      , MonadFix m
      , MonadHold t m
-     , Adjustable t m
-     , NotReady t m
      )
-  => P.CreateProcess
-  -> Maybe Command
+  => ProcessGroups
+  -> P.CreateProcess
+  -> Behavior t (Maybe Command)
+  -- ^ Expression to evaluate after each successful load, as of that load
   -> Event t ()
   -> Event t ()
-  -> m (Repl t)
+  -> m (GHCi t)
 ghciWatch = ghciWatchIgnoring (const $ const False)
 
 ghciWatchIgnoring
@@ -152,16 +417,17 @@ ghciWatchIgnoring
      , MonadIO m
      , MonadFix m
      , MonadHold t m
-     , Adjustable t m
-     , NotReady t m
      )
   => (FilePath -> FilePath -> Bool)
+  -- ^ Given the directory being watched and a changed file's path, whether to ignore the change
+  -> ProcessGroups
   -> P.CreateProcess
-  -> Maybe Command
+  -> Behavior t (Maybe Command)
+  -- ^ Expression to evaluate after each successful load, as of that load
   -> Event t ()
   -> Event t ()
-  -> m (Repl t)
-ghciWatchIgnoring ignore p mexpr reload shutdown = do
+  -> m (GHCi t)
+ghciWatchIgnoring ignore groups p mexpr reload shutdown = do
   -- Get the current directory so we can observe changes in it
   dir <- liftIO getCurrentDirectory
 
@@ -191,29 +457,13 @@ ghciWatchIgnoring ignore p mexpr reload shutdown = do
   batchedFsEvents <- batchOccurrences 0.05 fsEvents
 
   -- Call GHCi, request a reload every time the files we're watching change.
-  let reloadEvents = ((() <$ batchedFsEvents) <> reload)
+  let reloadEvents = (() <$ batchedFsEvents) <> reload
 
-  rec g <- ghci p sendExpr reloadEvents shutdown
-      sendExpr <- delay 0.1 $ fforMaybe (_repl_finished g) $ \finished -> case reverse (Map.elems finished) of
-            c@(Cmd cmd _ _):_ -> if displayCommand cmd == ":r" && not (hasErrors c)
-              then case mexpr of
-                Nothing -> Nothing
-                Just expr -> Just [expr]
-              else Nothing
-            _ -> Nothing
+  rec g <- ghci groups p sendExpr reloadEvents shutdown
+      -- Only the latest load decides whether the app should start. Sent as
+      -- soon as the load finishes: an earlier version waited 0.1 s first, for
+      -- reasons never recorded, so a suspect should something odd turn up.
+      let sendExpr = attachWithMaybe (\e ls -> case NE.last ls of
+            LoadResult_Ok -> pure <$> e
+            LoadResult_Failed -> Nothing) mexpr (_ghci_loaded g)
   pure g
-
-failedModulesLoaded :: ByteString
-failedModulesLoaded = "Failed,.*module.*loaded." :: ByteString
-
--- TODO: Is there a way to distinguish GHCi's actual exception output
--- from someone printing "*** Exception:" to stderr?
--- TODO: Are there other exception patterns to watch out for?
-exceptionMessage :: ByteString
-exceptionMessage = "\\*\\*\\* Exception:.*" :: ByteString
-
-interactiveErrorMessage :: ByteString
-interactiveErrorMessage = "<interactive>:.*:.*:.error:.*" :: ByteString
-
-moduleLoadError :: ByteString
-moduleLoadError = "^.+\\.(l)?hs:[0-9]+:[0-9]+: error:$"
