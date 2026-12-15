@@ -34,6 +34,7 @@ import Control.Concurrent (myThreadId, throwTo)
 import Control.Exception (IOException, finally, handle)
 import Control.Monad.Fix (MonadFix)
 import Control.Monad.IO.Class (MonadIO, liftIO)
+import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as C8
 import Data.Foldable (for_, toList, traverse_)
@@ -49,6 +50,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import Data.Text.Encoding (decodeUtf8With)
 import Data.Text.Encoding.Error (lenientDecode)
+import Data.These (These(..))
 import System.Directory (getCurrentDirectory)
 import System.Exit (ExitCode(..))
 import qualified System.FSNotify as FS
@@ -89,6 +91,11 @@ data GHCi t = GHCi
   -- meant for people, which a program could imitate by printing the same
   -- thing. That would need GHCi to report exceptions in a structured form, as
   -- @-fdiagnostics-as-json@ does for compile-time diagnostics.
+  , _ghci_sent :: Event t (Map Int Command)
+  -- ^ The commands given to 'ghci' to send (for 'ghciWatch', the other
+  -- commands given to it), with the indices they got (see 'Repl'), in the same
+  -- frame as they're given. Those 'ghci' sends itself, such as for reloads,
+  -- aren't included.
   }
 
 -- | What GHCi is doing.
@@ -151,7 +158,7 @@ ghci groups runGhci expr reload shutdown = do
     r <- repl runGhci { P.create_group = True } setup inputs mkMarker isMarker
     -- Its process group's ID is its process ID
     liftIO $ traverse_ (register groups) =<< P.getPid (_process_handle $ _repl_process r)
-    g <- session r
+    g <- session r $ lastOf expr (_repl_sent r)
     let inputs = mergeWith (<>)
           [ command ":r" <$ reloadNow
           , command ":q" <$ quitNow
@@ -219,39 +226,58 @@ ghci groups runGhci expr reload shutdown = do
 session
   :: forall t m. (Reflex t, MonadFix m, MonadHold t m)
   => Repl t
+  -> Event t (Map Int Command)
+  -- ^ What to report as '_ghci_sent'
   -> m (GHCi t)
-session r = do
+session r sent = do
+  -- The commands sent and not yet finished, by index. Sampled, rather than merged in with the output, as a caller may
+  -- send a command in response to what's reported here, such as a load finishing, in the same frame, and that's when
+  -- '_repl_sent' fires. Output a command gets can't come in that frame anyway. Index 0, startup, is never here.
+  unfinished <- foldDyn ($) Map.empty $ mergeWith (.)
+    [ (\ixs cs -> List.foldl' (flip Map.delete) cs ixs) <$> _repl_finished r
+    , Map.union <$> _repl_sent r
+    ]
   let inputs :: Event t [In]
       inputs = mergeWith (<>)
-        [ pure . In_Sent <$> _repl_sent r
-        , pure . In_Output <$> _repl_output r
+        [ pure . In_Output <$> _repl_output r
         , pure . In_Finished <$> _repl_finished r
         ]
-  (st, outs) <- mapAccum (\s ins -> List.foldl' (\(s', os) i -> (os <>) <$> step i s') (s, []) ins) state0 inputs
+  (st, outs) <- mapAccum (\s (cs, ins) -> List.foldl' (\(s', os) i -> (os <>) <$> step cs i s') (s, []) ins) state0 $
+    attach (current unfinished) inputs
   exited <- holdDyn Nothing $ Just <$> _repl_exited r
-  let activity = ffor3 exited (_repl_running r) st $ \ex running s -> case (ex, running) of
+  let activity = (\ex running s cs -> case (ex, running) of
         (Just c, _) -> Activity_Exited c
         (Nothing, Nothing) -> Activity_Idle
-        (Nothing, Just ix) -> case Map.lookup ix (_state_pending s) of
-          Nothing -> Activity_Idle
-          Just p
-            | pendingIsLoad p -> Activity_Loading $ _pending_progress p
-            | otherwise -> maybe Activity_Idle Activity_Evaluating $ _pending_command p
-  diagnostics <- holdUniqDyn $ ffor st $ \s ->
-    List.foldl' (flip commitDiagnostics) (_state_diagnostics s) (Map.elems $ _state_pending s)
+        (Nothing, Just ix) ->
+          let progress = _pending_progress =<< Map.lookup ix (_state_pending s)
+          in case Map.lookup ix cs of
+               Just c | not (isLoadCommand c) -> Activity_Evaluating c
+               Just _ -> Activity_Loading progress
+               Nothing
+                 | ix == 0 -> Activity_Loading progress
+                 | otherwise -> Activity_Idle)
+        <$> exited <*> _repl_running r <*> st <*> unfinished
+  diagnostics <- holdUniqDyn $ ffor2 st unfinished $ \s cs ->
+    List.foldl' (\ds (ix, p) -> commitDiagnostics (Map.lookup ix cs) p ds) (_state_diagnostics s) (Map.toList $ _state_pending s)
   pure $ GHCi
     { _ghci_repl = r
     , _ghci_activity = activity
     , _ghci_diagnostics = diagnostics
     , _ghci_loaded = fmapMaybe (\os -> nonEmpty [l | Out_Loaded l <- os]) outs
     , _ghci_evaluated = fmapMaybe (\os -> nonEmpty [e | Out_Evaluated e <- os]) outs
+    , _ghci_sent = sent
     }
+
+-- | Of the commands sent in a frame, those given last, by a source of commands that was merged in last, as these were.
+lastOf :: Reflex t => Event t [Command] -> Event t (Map Int Command) -> Event t (Map Int Command)
+lastOf = alignEventWithMaybe $ \case
+  These cs m -> Just . Map.fromDistinctAscList . List.drop (Map.size m - length cs) $ Map.toAscList m
+  _ -> Nothing
 
 -- * Interpreting output
 
 data In
-  = In_Sent (Map Int Command)
-  | In_Output (NonEmpty Line)
+  = In_Output (NonEmpty Line)
   | In_Finished (NonEmpty Int)
 
 data Out
@@ -267,9 +293,7 @@ data State = State
 
 -- | What we've learnt so far from an unfinished command's output.
 data Pending = Pending
-  { _pending_command :: !(Maybe Command)
-  -- ^ 'Nothing' for startup.
-  , _pending_progress :: !(Maybe Progress)
+  { _pending_progress :: !(Maybe Progress)
   , _pending_compiled :: !(Set FilePath)
   , _pending_diagnostics :: !(Map FilePath [Diagnostic])
   -- ^ Newest first.
@@ -277,31 +301,28 @@ data Pending = Pending
   }
 
 state0 :: State
-state0 = State (Map.singleton 0 $ pending Nothing) Map.empty
+state0 = State (Map.singleton 0 pending) Map.empty
 
-pending :: Maybe Command -> Pending
-pending c = Pending c Nothing Set.empty Map.empty Nothing
+pending :: Pending
+pending = Pending Nothing Set.empty Map.empty Nothing
 
-pendingIsLoad :: Pending -> Bool
-pendingIsLoad = maybe True isLoadCommand . _pending_command
-
-step :: In -> State -> (State, [Out])
-step i s = case i of
-  -- Output can arrive before its command is sent, from something the previous command left running.
-  In_Sent m -> (s { _state_pending = Map.unionWith (\old new -> old { _pending_command = _pending_command new }) (_state_pending s) (pending . Just <$> m) }, [])
+-- | Take account of some input, given the commands sent and not yet finished. A command with none is a load:
+-- startup's, or one whose output (from something the previous command left running) came before it was sent.
+step :: Map Int Command -> In -> State -> (State, [Out])
+step cs i s = case i of
   In_Output ls ->
-    ( s { _state_pending = List.foldl' (\ps l -> Map.alter (Just . line l . fromMaybe (pending Nothing)) (_line_command l) ps) (_state_pending s) (toList ls) }
+    ( s { _state_pending = List.foldl' (\ps l -> Map.alter (Just . line l . fromMaybe pending) (_line_command l) ps) (_state_pending s) (toList ls) }
     , []
     )
   In_Finished ixs -> List.foldl' finish (s, []) ixs
   where
-    finish (s', os) ix = case Map.updateLookupWithKey (\_ _ -> Nothing) ix (_state_pending s') of
-      (Nothing, _) -> (s', os)
-      (Just p, ps) ->
-        ( State ps (commitDiagnostics p (_state_diagnostics s'))
-        , os <> [outcome p]
-        )
-    outcome p = case _pending_command p of
+    -- One that printed nothing, such as an import, has nothing pending
+    finish (s', os) ix =
+      let (p, ps) = first (fromMaybe pending) $ Map.updateLookupWithKey (\_ _ -> Nothing) ix (_state_pending s')
+      in ( State ps (commitDiagnostics (Map.lookup ix cs) p (_state_diagnostics s'))
+         , os <> [outcome ix p]
+         )
+    outcome ix p = case Map.lookup ix cs of
       Just c | not (isLoadCommand c) -> Out_Evaluated c
       _ -> Out_Loaded $ fromMaybe
         (if any (any isError) (_pending_diagnostics p) then LoadResult_Failed else LoadResult_Ok)
@@ -332,14 +353,14 @@ line (Line _ s l) p = case s of
 -- same as the diagnostics' @span.file@: otherwise a file's old diagnostics
 -- would never be replaced. So far, they've matched whether absolute (as under
 -- @cabal repl@) or relative.
-commitDiagnostics :: Pending -> Diagnostics -> Diagnostics
-commitDiagnostics p old = Map.union (reverse <$> _pending_diagnostics p) $
+commitDiagnostics :: Maybe Command -> Pending -> Diagnostics -> Diagnostics
+commitDiagnostics c p old = Map.union (reverse <$> _pending_diagnostics p) $
   if replacesModules
     then Map.empty
     else Map.filterWithKey (\f _ -> onDisk f && not (Set.member f $ _pending_compiled p)) old
   where
     onDisk f = not (null f) && not ("<" `List.isPrefixOf` f)
-    replacesModules = case C8.words . displayCommand <$> _pending_command p of
+    replacesModules = case C8.words . displayCommand <$> c of
       Just (w : _) -> w `elem` [":l", ":load"]
       _ -> False
 
@@ -404,6 +425,8 @@ ghciWatch
   -> P.CreateProcess
   -> Behavior t (Maybe Command)
   -- ^ Expression to evaluate after each successful load, as of that load
+  -> Event t [Command]
+  -- ^ Other commands to send, such as expressions typed in by a user
   -> Event t ()
   -> Event t ()
   -> m (GHCi t)
@@ -424,10 +447,12 @@ ghciWatchIgnoring
   -> P.CreateProcess
   -> Behavior t (Maybe Command)
   -- ^ Expression to evaluate after each successful load, as of that load
+  -> Event t [Command]
+  -- ^ Other commands to send, such as expressions typed in by a user
   -> Event t ()
   -> Event t ()
   -> m (GHCi t)
-ghciWatchIgnoring ignore groups p mexpr reload shutdown = do
+ghciWatchIgnoring ignore groups p mexpr other reload shutdown = do
   -- Get the current directory so we can observe changes in it
   dir <- liftIO getCurrentDirectory
 
@@ -459,11 +484,12 @@ ghciWatchIgnoring ignore groups p mexpr reload shutdown = do
   -- Call GHCi, request a reload every time the files we're watching change.
   let reloadEvents = (() <$ batchedFsEvents) <> reload
 
-  rec g <- ghci groups p sendExpr reloadEvents shutdown
+  rec g <- ghci groups p (mergeWith (<>) [sendExpr, other]) reloadEvents shutdown
       -- Only the latest load decides whether the app should start. Sent as
       -- soon as the load finishes: an earlier version waited 0.1 s first, for
       -- reasons never recorded, so a suspect should something odd turn up.
       let sendExpr = attachWithMaybe (\e ls -> case NE.last ls of
             LoadResult_Ok -> pure <$> e
             LoadResult_Failed -> Nothing) mexpr (_ghci_loaded g)
-  pure g
+  -- The other commands are merged in last
+  pure g {_ghci_sent = lastOf other $ _ghci_sent g}

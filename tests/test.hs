@@ -40,8 +40,12 @@ batchTest = do
     pb <- getPostBuild
     g <- ghci groups (P.shell ghciExe) (commands ["1", "2", "3", ":q"] <$ pb) never never
     evaluated <- foldDyn (flip (<>) . toList) [] $ _ghci_evaluated g
-    performEvent $ ffor (tag (current evaluated) (_repl_exited $ _ghci_repl g)) $ \es -> liftIO $
-      check "Every evaluation reported" (map displayCommand es) ["1", "2", "3"]
+    sent <- foldDyn (flip Map.union) Map.empty $ _ghci_sent g
+    performEvent $ ffor (tag ((,) <$> current evaluated <*> current sent) (_repl_exited $ _ghci_repl g)) $ \(es, s) -> liftIO $
+      and <$> sequence
+        [ check "Every evaluation reported" (map displayCommand es) ["1", "2", "3"]
+        , check "Indices of the commands given together" (displayCommand <$> s) (Map.fromList $ zip [1 ..] ["1", "2", "3", ":q"])
+        ]
 
 -- | Output by command index: (stdout, stderr)
 type Output = Map Int ([ByteString], [ByteString])
@@ -95,16 +99,18 @@ ghciTest = do
     output <- collectOutput r
     loads <- foldDyn (flip (<>) . toList) [] $ _ghci_loaded g
     evaluated <- foldDyn (flip (<>) . toList) [] $ _ghci_evaluated g
+    sent <- foldDyn (flip Map.union) Map.empty $ _ghci_sent g
     -- Diagnostics as of the end of each command
     diagnostics <- foldDyn (uncurry Map.insert) Map.empty $
       attachPromptlyDynWith (\ds ixs -> (last (toList ixs), ds)) (_ghci_diagnostics g) (_repl_finished r)
-    passed <- performEvent $ ffor (tag ((,,,) <$> current output <*> current loads <*> current evaluated <*> current diagnostics) (_repl_exited r)) $ \(o, ls, es, ds) -> liftIO $ do
+    passed <- performEvent $ ffor (tag ((,,,,) <$> current output <*> current loads <*> current evaluated <*> current diagnostics <*> current sent) (_repl_exited r)) $ \(o, ls, es, ds, s) -> liftIO $ do
       let out ix = maybe [] fst $ Map.lookup ix o
           errorsAt ix = [d | d <- maybe [] (concat . Map.elems) (Map.lookup ix ds), isError d]
       and <$> sequence
         [ check "Load and run (exe-pkg/Main.hs:main)" (out 2) ["Hello, Haskell!"]
         , check "Loads: startup, exe-pkg, lib-pkg-err, lib-pkg" ls [LoadResult_Ok, LoadResult_Ok, LoadResult_Failed, LoadResult_Ok]
         , check "Evaluations" (map displayCommand es) ["main", "import MyLib", "err", "notFound", "done", "putStr \"a\\n\\n\"", "putStr \"b\""]
+        , check "Indices of the commands given" s script
         , check "Failed load reports a structured error" (any (T.isInfixOf "Multiple declarations") $ concatMap _diagnostic_message $ errorsAt 3) True
         , check "Successful load clears it" (errorsAt 4) []
         , check "Load summary (lib-pkg)" (any ("Ok, four modules loaded" `C8.isInfixOf`) (out 4)) True
@@ -125,7 +131,7 @@ watchAndReloadTest = withSystemTempDirectory "reflex-ghci-test" $ \p -> do
   let cmd = P.proc ghciExe ["-fdiagnostics-as-json", "-i" <> p <> "/lib-pkg-err/src", "MyLib"]
   withCurrentDirectory p $ withProcessGroups $ \groups -> runHeadlessApp $ do
     -- Quits once the fixed file has loaded
-    rec g <- ghciWatch groups cmd (pure Nothing) never $ () <$ ffilter (elem LoadResult_Ok) (_ghci_loaded g)
+    rec g <- ghciWatch groups cmd (pure Nothing) never never $ () <$ ffilter (elem LoadResult_Ok) (_ghci_loaded g)
     loadFailedDelayed <- debounce 0.5 $ ffilter (elem LoadResult_Failed) $ _ghci_loaded g
     performEvent_ $ ffor loadFailedDelayed $ \_ -> liftIO $ do
       putStrLn "copying fixed file"

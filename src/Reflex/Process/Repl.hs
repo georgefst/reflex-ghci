@@ -35,7 +35,6 @@ import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.Align (align)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as C8
-import Data.IORef
 import qualified Data.List as List
 import Data.List.NonEmpty (NonEmpty, nonEmpty)
 import qualified Data.Map as Map
@@ -62,7 +61,9 @@ data Repl t = Repl
   { _repl_process :: Process t ByteString ByteString
   -- ^ The underlying repl process: its handle, its raw output, and so on.
   , _repl_sent :: Event t (Map Int Command)
-  -- ^ Commands as they are written to the repl's stdin, keyed by index.
+  -- ^ Commands as they are written to the repl's stdin, keyed by index. Fires
+  -- in the same frame as they're given to 'repl', numbered in the order given,
+  -- so that a caller can tell which index each of its commands got.
   , _repl_output :: Event t (NonEmpty Line)
   -- ^ Complete lines of output, in the order they were read, each tagged with
   -- the index of the command that produced it. The markers that delimit
@@ -140,10 +141,8 @@ repl
   -- ^ @isMarker n line@: whether @line@ is the marker printed by @mkMarker n@.
   -> m (Repl t)
 repl runRepl setup cmds mkMarker isMarker = do
-  next <- liftIO $ newIORef (1 :: Int)
-  sent <- performEvent $ ffor cmds $ \inputs -> liftIO $
-    fmap Map.fromList $ forM inputs $ \input' ->
-      atomicModifyIORef' next $ \n -> (succ n, (n, input'))
+  sent <- fmap (ffilter (not . Map.null)) $
+    mapAccum_ (\n cs -> (n + length cs, Map.fromList (zip [n ..] cs))) 1 cmds
   pb <- getPostBuild
   let setupMessage = C8.concat (map (<> "\n") setup) <> mkMarker 1 <> "\n"
       commandsMessage m = C8.concat

@@ -12,6 +12,8 @@
 * *Breaking change*: `ghci`, `ghciWatch` and `ghciWatchIgnoring` take a `ProcessGroups`, from the new `withProcessGroups`, which kills every session's process group however the program ends, and turns SIGHUP and SIGTERM into an exception in the calling thread so that it gets the chance. GHCi being in a group of its own, it no longer gets the terminal's SIGHUP, so would otherwise outlive a program that ends while it's evaluating something.
 * Shutting down interrupts an expression being evaluated before sending `:q`, rather than leaving `:q` unread until GHCi is killed.
 * Support reflex-vty 1.3.
+* *Breaking change*: `ghciWatch` and `ghciWatchIgnoring` take an `Event` of other commands to send, such as expressions typed in by a user. `_ghci_sent` reports the indices they got.
+* `_repl_sent` fires in the same frame as the commands are given, numbered in the order given, so that a caller can tell which index each got. `GHCi`'s new `_ghci_sent` does so for the commands given to `ghci` (or the other commands given to `ghciWatch`).
 
 ## 0.2.0.1
 

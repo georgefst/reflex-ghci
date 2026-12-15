@@ -26,7 +26,7 @@ run cmd expr = withProcessGroups $ \groups -> mainWidget def $ initManager_ $ do
   tabNavigation
   exit' <- keyCombo (V.KChar 'c', [V.MCtrl])
   exit <- keyCombo (V.KChar 'x', [V.MCtrl])
-  rec g <- ghciWatch groups (P.shell cmd) (pure $ unsafeCommand . T.encodeUtf8 . T.pack <$> expr) reload ((() <$ exit) <> (() <$ exit') <> quit)
+  rec g <- ghciWatch groups (P.shell cmd) (pure $ unsafeCommand . T.encodeUtf8 . T.pack <$> expr) never reload ((() <$ exit) <> (() <$ exit') <> quit)
       -- The most recent output, newest last
       output <- foldDyn (\ls acc -> Seq.drop (Seq.length acc + length ls - outputLimit) $ acc <> Seq.fromList (toList ls)) Seq.empty $
         _repl_output $ _ghci_repl g
