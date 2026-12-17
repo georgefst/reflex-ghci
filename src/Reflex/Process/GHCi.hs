@@ -169,14 +169,14 @@ ghci
   -> m (GHCi t)
 ghci groups runGhci expr reload shutdown = do
   rec
-    r <- repl runGhci { P.create_group = True } setup inputs mkMarker isMarker
+    r <- repl runGhci { P.create_group = True } setup (map snd <$> inputs) mkMarker isMarker
     -- Its process group's ID is its process ID
     liftIO $ traverse_ (register groups) =<< P.getPid (_process_handle $ _repl_process r)
-    g <- session r $ lastOf expr (_repl_sent r)
+    g <- session r $ sentFrom inputs (_repl_sent r)
     let inputs = mergeWith (<>)
-          [ command ":r" <$ reloadNow
-          , command ":q" <$ quitNow
-          , expr
+          [ from False $ command ":r" <$ reloadNow
+          , from False $ command ":q" <$ quitNow
+          , from True expr
           ]
         activity = current $ _ghci_activity g
     -- Don't allow reloads too close together. Sometimes a single change that
@@ -282,10 +282,17 @@ session r sent = do
     , _ghci_sent = sent
     }
 
--- | Of the commands sent in a frame, those given last, by a source of commands that was merged in last, as these were.
-lastOf :: Reflex t => Event t [Command] -> Event t (Map Int Command) -> Event t (Map Int Command)
-lastOf = alignEventWithMaybe $ \case
-  These cs m -> Just . Map.fromDistinctAscList . List.drop (Map.size m - length cs) $ Map.toAscList m
+-- | Tags commands with whether they're the ones of interest, to be picked out again by 'sentFrom'.
+from :: Reflex t => Bool -> Event t [Command] -> Event t [(Bool, Command)]
+from b = fmap (map ((,) b))
+
+-- | Of the commands sent in a frame, those tagged as of interest, given the tagged commands they were sent from. As
+-- '_repl_sent' numbers commands in the order given, the indices it reports pair up with the tags in order.
+sentFrom :: Reflex t => Event t [(Bool, Command)] -> Event t (Map Int Command) -> Event t (Map Int Command)
+sentFrom = alignEventWithMaybe $ \case
+  These cs m ->
+    let m' = Map.fromDistinctAscList [ic | ((True, _), ic) <- zip cs (Map.toAscList m)]
+    in if Map.null m' then Nothing else Just m'
   _ -> Nothing
 
 -- * Interpreting output
@@ -497,12 +504,12 @@ ghciWatchIgnoring ignore groups p mexpr other reload shutdown = do
   -- Call GHCi, request a reload every time the files we're watching change.
   let reloadEvents = (() <$ batchedFsEvents) <> reload
 
-  rec g <- ghci groups p (mergeWith (<>) [sendExpr, other]) reloadEvents shutdown
+  rec g <- ghci groups p (map snd <$> inputs) reloadEvents shutdown
       -- Only the latest load decides whether the app should start. Sent as
       -- soon as the load finishes: an earlier version waited 0.1 s first, for
       -- reasons never recorded, so a suspect should something odd turn up.
       let sendExpr = attachWithMaybe (\e ls -> case NE.last ls of
             LoadResult_Ok -> pure <$> e
             LoadResult_Failed -> Nothing) mexpr (_ghci_loaded g)
-  -- The other commands are merged in last
-  pure g {_ghci_sent = lastOf other $ _ghci_sent g}
+          inputs = mergeWith (<>) [from False sendExpr, from True other]
+  pure g {_ghci_sent = sentFrom inputs $ _ghci_sent g}
