@@ -23,6 +23,8 @@ module Reflex.Process.GHCi
   , Evaluated(..)
   , Diagnostics
   , isLoadCommand
+  , ghciInput
+  , ghciInputSource
     -- * Re-exports
   , module X
   ) where
@@ -141,6 +143,19 @@ isLoadCommand :: Command -> Bool
 isLoadCommand c = case C8.words (displayCommand c) of
   w : _ -> w `elem` [":r", ":reload", ":l", ":load", ":add"]
   [] -> False
+
+-- | One unit of input for GHCi: a single line as it is, or several in a
+-- @:{@ … @:}@ block, which GHCi takes as one, layout and all. A line of a
+-- block that's just @:}@ would end it early.
+ghciInput :: ByteString -> Command
+ghciInput s = case C8.lines s of
+  [l] -> unsafeCommand l
+  ls -> unsafeCommand $ C8.intercalate "\n" $ [":{"] <> ls <> [":}"]
+
+-- | What 'ghciInput' was given, but for a final newline.
+ghciInputSource :: Command -> ByteString
+ghciInputSource c = fromMaybe s $ C8.stripPrefix ":{\n" s >>= C8.stripSuffix "\n:}"
+  where s = displayCommand c
 
 -- | Runs a GHCi process, in a process group of its own, so that interrupting
 -- it affects nothing else, and so that everything it starts can be killed

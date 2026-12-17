@@ -230,7 +230,9 @@ stepStreams isMarker new (o, e) = case new of
 -- * Commands to send to the repl
 
 -- | A string that will be sent to the repl for evaluation. A newline will be
--- appended to the end of the string. 'Command's should not themselves contain newlines.
+-- appended to the end of the string. 'Command's should not themselves contain
+-- newlines, unless the repl takes them all as one input, as GHCi does a
+-- @:{@ … @:}@ block (see 'Reflex.Process.GHCi.ghciInput').
 newtype Command = Command { unCommand :: ByteString }
   deriving (Show, Read, Eq, Ord)
 

@@ -94,8 +94,11 @@ ghciTest = do
             , "done" -- 8
             , "putStr \"a\\n\\n\"" -- 9
             , "putStr \"b\"" -- 10
-            , ":q" -- 11
             ]
+            <> [ghciInput multiLine] -- 11
+            <> commands [":q"] -- 12
+          -- Not the same at all on one line
+          multiLine = "do\n  putStrLn \"x\"\n  putStrLn \"y\""
     output <- collectOutput r
     loads <- foldDyn (flip (<>) . toList) [] $ _ghci_loaded g
     evaluated <- foldDyn (flip (<>) . toList) [] $ _ghci_evaluated g
@@ -109,8 +112,8 @@ ghciTest = do
       and <$> sequence
         [ check "Load and run (exe-pkg/Main.hs:main)" (out 2) ["Hello, Haskell!"]
         , check "Loads: startup, exe-pkg, lib-pkg-err, lib-pkg" ls [LoadResult_Ok, LoadResult_Ok, LoadResult_Failed, LoadResult_Ok]
-        , check "Evaluations" (map (displayCommand . _evaluated_command) es) ["main", "import MyLib", "err", "notFound", "done", "putStr \"a\\n\\n\"", "putStr \"b\""]
-        , check "Evaluations' indices" (map _evaluated_index es) [2, 5, 6, 7, 8, 9, 10]
+        , check "Evaluations" (map (ghciInputSource . _evaluated_command) es) ["main", "import MyLib", "err", "notFound", "done", "putStr \"a\\n\\n\"", "putStr \"b\"", multiLine]
+        , check "Evaluations' indices" (map _evaluated_index es) [2, 5, 6, 7, 8, 9, 10, 11]
         , check "Indices of the commands given" s script
         , check "Evaluation's own error (notFound)" (map (any (T.isInfixOf "Variable not in scope: notFound") . _diagnostic_message) . concatMap _evaluated_diagnostics $ filter ((== 7) . _evaluated_index) es) [True]
         , check "No error of its own (done)" (concatMap _evaluated_diagnostics $ filter ((== 8) . _evaluated_index) es) []
@@ -122,7 +125,8 @@ ghciTest = do
         , check "Expression completed (done)" (out 8) ["done"]
         , check "Trailing blank line kept" (out 9) ["a", ""]
         , check "Unterminated output" (out 10) ["b"]
-        , check "Quit" (out 11) ["Leaving GHCi."]
+        , check "Multi-line input, layout and all" (out 11) ["x", "y"]
+        , check "Quit" (out 12) ["Leaving GHCi."]
         ]
     pure $ passed
 
